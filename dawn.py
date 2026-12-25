@@ -2,8 +2,8 @@
 """Builds <year>.ics: astronomical dawn (sun 18 degrees below the horizon) for every day.
 
   dawn.py build LAT LON     write the calendar for a place
-  dawn.py sync              read the newest iPhone location file; if you have moved,
-                            rebuild, commit and push (this is what the Mac job runs)
+  dawn.py event             rebuild from the location sent by the iPhone shortcut
+                            (run by .github/workflows/update.yml)
 
 Python standard library only. Coordinates are rounded to 0.1 degree and are never
 written to the calendar, the commit message or this repository.
@@ -11,24 +11,14 @@ written to the calendar, the commit message or this repository.
 import datetime as dt
 import json
 import math
+import os
 import re
-import subprocess
 import sys
-import time
 from pathlib import Path
 
 YEAR = 2027
 REPO = Path(__file__).resolve().parent
 OUT = REPO / f"{YEAR}.ics"
-STATE = Path.home() / ".astronomical_dawn_state.json"
-ICLOUD = Path.home() / "Library/Mobile Documents"
-LOCATION_FILES = [
-    # "Update Location" shortcut
-    ICLOUD / "iCloud~is~workflow~my~workflows/Documents/locations.txt",
-    ICLOUD / "iCloud~is~workflow~my~workflows/Documents/location.txt",
-    # "Update Location File" shortcut
-    ICLOUD / "com~apple~CloudDocs/Location_Sync/current_location.json",
-]
 UTC = dt.timezone.utc
 
 
@@ -84,67 +74,33 @@ def build(lat, lon):
     return count
 
 
-def read_file(path):
-    # iCloud may have evicted the file; ask for it and give it a moment.
-    subprocess.run(["brctl", "download", str(path)], capture_output=True)
-    for attempt in range(6):
-        try:
-            return path.read_text(encoding="utf-8")
-        except OSError:
-            if attempt == 5:
-                raise
-            time.sleep(5)
+def times():
+    return re.findall(rb"^DTSTART:.*$", OUT.read_bytes(), re.M) if OUT.exists() else []
 
 
-def parse(text):
-    def get(name):
-        m = re.search(name + r'"?\s*:\s*"?(-?\d+(?:\.\d+)?)', text, re.I)
-        if not m:
-            raise ValueError(f"no {name} in location file")
-        return float(m.group(1))
-    lat, lon = get("latitude"), get("longitude")
-    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-        raise ValueError("location out of range")
-    return round(lat, 1), round(lon, 1)
-
-
-def git(*args):
-    return subprocess.run(["git", "-C", str(REPO), *args], check=True, capture_output=True, text=True).stdout
-
-
-def sync():
-    files = [p for p in LOCATION_FILES if p.exists()]
-    if not files:
-        sys.exit("No iPhone location file found. Run the Update Location shortcut.")
-    newest = max(files, key=lambda p: p.stat().st_mtime)
-    stamp = newest.stat().st_mtime
-    state = json.loads(STATE.read_text()) if STATE.exists() else {}
-    if stamp <= state.get("stamp", 0):
-        return
-    where = list(parse(read_file(newest)))
-    if where != state.get("where"):
-        git("checkout", "--", OUT.name)  # drop leftovers from an interrupted run
-        git("pull", "--rebase", "--quiet")
-        count = build(*where)
-        git("add", OUT.name)
-        git("commit", "-m", "Update dawn times for new location")
-        try:
-            git("push", "--quiet")
-        except subprocess.CalledProcessError:
-            git("reset", "--hard", "--quiet", "HEAD~1")  # retry cleanly next run
-            raise
-        print(f"{dt.datetime.now():%Y-%m-%d %H:%M} updated {OUT.name} ({count} days)")
-    STATE.write_text(json.dumps({"stamp": stamp, "where": where}))
-    STATE.chmod(0o600)
+def from_event():
+    """Rebuild from the location the iPhone sent. This log is public: never print the location."""
+    try:
+        inputs = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["inputs"]
+        lat, lon = (float(str(inputs[k]).strip().replace(",", ".")) for k in ("latitude", "longitude"))
+        ok = -90 <= lat <= 90 and -180 <= lon <= 180
+    except (KeyError, TypeError, ValueError):
+        ok = False
+    if not ok:
+        sys.exit("The latitude or longitude sent was missing or not a valid number.")
+    before, old = times(), OUT.read_bytes() if OUT.exists() else b""
+    count = build(lat, lon)
+    if before and times() == before:
+        OUT.write_bytes(old)
+        print("Same location, nothing to update")
+    else:
+        print(count, "days updated")
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "build":
         print(build(float(sys.argv[2]), float(sys.argv[3])), "days written to", OUT.name)
-    elif sys.argv[1:] == ["sync"]:
-        try:
-            sync()
-        except subprocess.CalledProcessError as e:
-            sys.exit(f"{' '.join(e.cmd[3:])} failed: {e.stderr.strip()}")
+    elif sys.argv[1:] == ["event"]:
+        from_event()
     else:
         sys.exit(__doc__)

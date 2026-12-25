@@ -1,0 +1,39 @@
+name: Update dawn times
+
+# Started by the iPhone shortcut. The repo is public, so nothing here may print the inputs.
+on:
+  workflow_dispatch:
+    inputs:
+      latitude:
+        required: true
+        type: string
+      longitude:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency: update-dawn
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - run: python3 dawn.py event
+      - name: Publish if the times changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if git diff --quiet -- 2027.ics; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update dawn times" -- 2027.ics
+          git push
+          # Pushes made by a workflow don't rebuild Pages, so ask for it.
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
